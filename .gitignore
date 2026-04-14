@@ -1,0 +1,28 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.env
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Model checkpoints (usually large - add back if needed)
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.h5
+
+# Data (comment out if you want to include)
+# data/
