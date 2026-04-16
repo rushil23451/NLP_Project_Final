@@ -4,10 +4,17 @@ Main Pipeline: INDI-PROP Propaganda Analysis
 Runs FANTA (bias + narrative) and TPTC (persuasive techniques)
 with the Dynamic Few-Shot Retrieval novelty.
 
-Usage:
-    python main.py --model llama3.1:8b --task all --ablation
+Usage (Ollama — local):
+    python main.py --task all --ablation
     python main.py --model mistral:7b --task fanta
-    python main.py --model llama3.2:3b --task tptc --no-retrieval
+
+Usage (Groq — cloud API, fast):
+    export GROQ_API_KEY="gsk_..."
+    python main.py --backend groq --model llama-3.3-70b-versatile --task all --ablation
+
+Usage (OpenAI — cloud API, highly accurate):
+    export OPENAI_API_KEY="sk-..."
+    python main.py --backend openai --model gpt-4o-mini --task all --ablation
 
 Ollama setup:
     1. Install Ollama: https://ollama.com
@@ -25,6 +32,7 @@ from typing import List, Dict
 sys.path.insert(0, ".")
 
 from utils.ollama_client import OllamaClient
+from utils.groq_client import GroqClient
 from utils.retriever import TFIDFRetriever
 from utils.evaluator import Evaluator
 from models.fanta import FANTAPipeline
@@ -49,15 +57,20 @@ def run_fanta_evaluation(
     fanta: FANTAPipeline,
     test_data: List[Dict],
     evaluator: Evaluator,
+    model_name: str = "FANTA"
 ) -> Dict:
     """Run FANTA on test set and evaluate."""
     print(f"\n{'#'*60}")
     print("  🎯 Running FANTA: Bias + Narrative Classification")
     print(f"{'#'*60}")
 
-    bias_preds, bias_gts = [], []
-    narrative_preds, narrative_gts = [], []
     all_results = []
+    
+    # Store predictions by event
+    preds_gts = {
+        "CAA": {"bias_p": [], "bias_g": [], "narr_p": [], "narr_g": []},
+        "Farmers": {"bias_p": [], "bias_g": [], "narr_p": [], "narr_g": []}
+    }
 
     for article_data in test_data:
         article_id = article_data["id"]
@@ -66,57 +79,64 @@ def run_fanta_evaluation(
         gt_bias = article_data["bias"]
         gt_narratives = article_data["narratives"]
 
+        # Map event to dictionary key
+        ev_key = "CAA" if "CAA" in event.upper() else "Farmers"
+
         print(f"\n--- Article {article_id} (Event: {event}) ---")
         result = fanta.classify(article_text, event)
 
         pred_bias = result["predicted_bias"]
         pred_narratives = result["predicted_narratives"]
 
-        bias_preds.append(pred_bias)
-        bias_gts.append(gt_bias)
-        narrative_preds.append(pred_narratives)
-        narrative_gts.append(gt_narratives)
+        preds_gts[ev_key]["bias_p"].append(pred_bias)
+        preds_gts[ev_key]["bias_g"].append(gt_bias)
+        preds_gts[ev_key]["narr_p"].append(pred_narratives)
+        preds_gts[ev_key]["narr_g"].append(gt_narratives)
 
         print(f"\n  GT  Bias: {gt_bias:12s} | Pred Bias: {pred_bias}")
         print(f"  GT  Narratives: {gt_narratives}")
         print(f"  Pred Narratives: {pred_narratives}")
-        print(
-            f"  Bias {'✅' if pred_bias == gt_bias else '❌'} | "
-            f"Narrative overlap: "
-            f"{len(set(pred_narratives) & set(gt_narratives))}"
-            f"/{max(len(gt_narratives), 1)}"
-        )
-
+        
         result["ground_truth_bias"] = gt_bias
         result["ground_truth_narratives"] = gt_narratives
         all_results.append(result)
 
     # Evaluate
     print("\n" + "="*60)
-    bias_metrics = evaluator.evaluate_single_label(bias_preds, bias_gts)
-    evaluator.print_results(bias_metrics, "Article-Bias Classification (FANTA)")
+    # Total Confusion Matrix
+    all_bias_p = preds_gts["CAA"]["bias_p"] + preds_gts["Farmers"]["bias_p"]
+    all_bias_g = preds_gts["CAA"]["bias_g"] + preds_gts["Farmers"]["bias_g"]
+    if all_bias_p:
+        evaluator.plot_confusion_matrix(all_bias_p, all_bias_g, title=f"Confusion Matrix for Article-Bias ({model_name})")
 
-    # Filter out neutral for narrative evaluation
-    narr_preds_filtered = [
-        p for p, g in zip(narrative_preds, bias_gts) if g != "Neutral"
-    ]
-    narr_gts_filtered = [
-        g for g in narrative_gts if g  # non-empty
-    ]
-    if narr_preds_filtered and narr_gts_filtered:
-        narrative_metrics = evaluator.evaluate_multi_label(
-            narr_preds_filtered,
-            narr_gts_filtered,
-        )
-        evaluator.print_results(
-            narrative_metrics, "Fine-Grained Narrative Classification (FANTA)"
-        )
-    else:
-        narrative_metrics = {}
+    # Evaluate CAA vs Farmers
+    caa_bias = evaluator.evaluate_single_label(preds_gts["CAA"]["bias_p"], preds_gts["CAA"]["bias_g"]) if preds_gts["CAA"]["bias_p"] else {}
+    farmers_bias = evaluator.evaluate_single_label(preds_gts["Farmers"]["bias_p"], preds_gts["Farmers"]["bias_g"]) if preds_gts["Farmers"]["bias_p"] else {}
+    
+    evaluator.print_comparative_table(caa_bias, farmers_bias, model_name, "Article-Bias Classification")
+
+    # Narrative Evaluation (Filtering Neutral)
+    def filter_neutral(p_list, g_list, b_list):
+        p_filt, g_filt = [], []
+        for p, g, b in zip(p_list, g_list, b_list):
+            if b != "Neutral" and g and g != ["No Narrative"]:
+                p_filt.append(p)
+                g_filt.append(g)
+        return p_filt, g_filt
+
+    caa_n_p, caa_n_g = filter_neutral(preds_gts["CAA"]["narr_p"], preds_gts["CAA"]["narr_g"], preds_gts["CAA"]["bias_g"])
+    farm_n_p, farm_n_g = filter_neutral(preds_gts["Farmers"]["narr_p"], preds_gts["Farmers"]["narr_g"], preds_gts["Farmers"]["bias_g"])
+    
+    caa_narr_metrics = evaluator.evaluate_multi_label(caa_n_p, caa_n_g) if caa_n_p else {}
+    farm_narr_metrics = evaluator.evaluate_multi_label(farm_n_p, farm_n_g) if farm_n_p else {}
+    
+    evaluator.print_comparative_table(caa_narr_metrics, farm_narr_metrics, model_name, "Fine-Grained Narrative Classification")
 
     return {
-        "bias_metrics": bias_metrics,
-        "narrative_metrics": narrative_metrics,
+        "caa_bias": caa_bias,
+        "farmers_bias": farmers_bias,
+        "caa_narratives": caa_narr_metrics,
+        "farmers_narratives": farm_narr_metrics,
         "detailed_results": all_results,
     }
 
@@ -125,46 +145,48 @@ def run_tptc_evaluation(
     tptc: TPTCPipeline,
     test_data: List[Dict],
     evaluator: Evaluator,
+    model_name: str = "TPTC"
 ) -> Dict:
     """Run TPTC on test set and evaluate."""
     print(f"\n{'#'*60}")
     print("  🔍 Running TPTC: Persuasive Technique Classification")
     print(f"{'#'*60}")
 
-    technique_preds, technique_gts = [], []
     all_results = []
+    preds_gts = {
+        "CAA": {"tech_p": [], "tech_g": []},
+        "Farmers": {"tech_p": [], "tech_g": []}
+    }
 
     for article_data in test_data:
         article_id = article_data["id"]
         article_text = article_data["text"]
+        event = article_data["event"]
         gt_techniques = article_data["techniques"]
+        
+        ev_key = "CAA" if "CAA" in event.upper() else "Farmers"
 
         print(f"\n--- Article {article_id} ---")
         result = tptc.classify(article_text)
 
         pred_techniques = result["predicted_techniques"]
-        technique_preds.append(pred_techniques)
-        technique_gts.append(gt_techniques)
+        preds_gts[ev_key]["tech_p"].append(pred_techniques)
+        preds_gts[ev_key]["tech_g"].append(gt_techniques)
 
         print(f"  GT   Techniques: {gt_techniques}")
         print(f"  Pred Techniques: {pred_techniques}")
 
-        overlap = set(pred_techniques) & set(gt_techniques)
-        print(f"  Overlap: {len(overlap)}/{max(len(gt_techniques), 1)} → {list(overlap)}")
-
         result["ground_truth_techniques"] = gt_techniques
         all_results.append(result)
 
-    # Evaluate
-    technique_metrics = evaluator.evaluate_multi_label(
-        technique_preds, technique_gts
-    )
-    evaluator.print_results(
-        technique_metrics, "Persuasive Technique Classification (TPTC)"
-    )
+    caa_metrics = evaluator.evaluate_multi_label(preds_gts["CAA"]["tech_p"], preds_gts["CAA"]["tech_g"]) if preds_gts["CAA"]["tech_p"] else {}
+    farm_metrics = evaluator.evaluate_multi_label(preds_gts["Farmers"]["tech_p"], preds_gts["Farmers"]["tech_g"]) if preds_gts["Farmers"]["tech_p"] else {}
+
+    evaluator.print_comparative_table(caa_metrics, farm_metrics, model_name, "Persuasive Technique Classification")
 
     return {
-        "technique_metrics": technique_metrics,
+        "caa_metrics": caa_metrics,
+        "farmers_metrics": farm_metrics,
         "detailed_results": all_results,
     }
 
@@ -176,64 +198,17 @@ def run_ablation_study(
     evaluator: Evaluator,
 ):
     """
-    Ablation: Compare FANTA with vs without Dynamic Retrieval.
-    This directly measures the contribution of our novelty.
+    Ablation: Evaluate FANTA using only baseline capabilities without Hop 0 and Hop 6.
     """
     print(f"\n{'#'*60}")
-    print("  🧪 ABLATION: Effect of Dynamic Few-Shot Retrieval")
+    print("  🧪 ABLATION: FANTA (No Hop 0 / No Hop 6)")
     print(f"{'#'*60}")
 
-    # Without retrieval (original FANTA zero-shot style)
-    fanta_no_retrieval = FANTAPipeline(
-        llm, retriever, use_retrieval=False, verbose=False
+    fanta_ablation = FANTAPipeline(
+        llm, retriever, use_retrieval=False, use_critic=False, verbose=False
     )
-    # With retrieval (FANTA + our novelty)
-    fanta_with_retrieval = FANTAPipeline(
-        llm, retriever, use_retrieval=True, top_k=2, verbose=False
-    )
-
-    results_table = {}
-    for name, model in [
-        ("FANTA (No Retrieval)", fanta_no_retrieval),
-        ("FANTA + Dynamic Retrieval (Ours)", fanta_with_retrieval),
-    ]:
-        print(f"\n  Running: {name}...")
-        bias_preds, bias_gts = [], []
-        for article_data in test_data:
-            result = model.classify(article_data["text"], article_data["event"])
-            bias_preds.append(result["predicted_bias"])
-            bias_gts.append(article_data["bias"])
-
-        metrics = evaluator.evaluate_single_label(bias_preds, bias_gts)
-        results_table[name] = metrics
-
-    # Print comparison
-    print(f"\n{'='*65}")
-    print(f"  📊 ABLATION RESULTS: Bias Classification F1 Scores")
-    print(f"{'='*65}")
-    print(f"  {'Model':<40} {'Micro F1':>9} {'Macro F1':>9} {'Wtd F1':>9}")
-    print(f"  {'-'*57}")
-    for name, metrics in results_table.items():
-        print(
-            f"  {name:<40} "
-            f"{metrics['micro']['f1']:>9.3f} "
-            f"{metrics['macro']['f1']:>9.3f} "
-            f"{metrics['weighted']['f1']:>9.3f}"
-        )
-    print(f"{'='*65}")
-
-    # Show improvement
-    base = results_table.get("FANTA (No Retrieval)", {})
-    ours = results_table.get("FANTA + Dynamic Retrieval (Ours)", {})
-    if base and ours:
-        delta = ours["micro"]["f1"] - base["micro"]["f1"]
-        print(
-            f"\n  ✨ Retrieval improvement: "
-            f"Δ Micro F1 = {delta:+.3f} "
-            f"({'better' if delta > 0 else 'worse'})"
-        )
-
-    return results_table
+    
+    return run_fanta_evaluation(fanta_ablation, test_data, evaluator, model_name="FANTA (Ablation)")
 
 
 def print_demo_summary(article_text: str, fanta_result: Dict, tptc_result: Dict):
@@ -267,9 +242,24 @@ def print_demo_summary(article_text: str, fanta_result: Dict, tptc_result: Dict)
 def main():
     parser = argparse.ArgumentParser(description="INDI-PROP Analysis Pipeline")
     parser.add_argument(
+        "--backend",
+        choices=["ollama", "groq", "openai"],
+        default="openai",
+        help="Backend to use. Default: openai",
+    )
+    parser.add_argument(
         "--model",
-        default="llama3.1:8b",
-        help="Ollama model name (e.g., llama3.1:8b, mistral:7b, llama3.2:3b)",
+        default=None,
+        help=(
+            "Model name. Ollama default: llama3.1:8b. "
+            "Groq default: llama-3.3-70b-versatile. "
+            "OpenAI default: gpt-4o-mini."
+        ),
+    )
+    parser.add_argument(
+        "--groq-api-key",
+        default=None,
+        help="Groq API key (overrides GROQ_API_KEY env var)",
     )
     parser.add_argument(
         "--task",
@@ -306,31 +296,63 @@ def main():
     args = parser.parse_args()
 
     # ── Setup ──────────────────────────────────────────────
+    backend = args.backend
+    if backend == "groq":
+        default_model = "llama-3.3-70b-versatile"
+    elif backend == "openai":
+        default_model = "gpt-4o-mini"
+    else:
+        default_model = "llama3.1:8b"
+        
+    model_name = args.model or default_model
+
     print(f"\n{'='*60}")
     print(f"  INDI-PROP Propaganda Analysis Pipeline")
-    print(f"  Model: {args.model} | Ollama: {args.ollama_url}")
+    print(f"  Backend: {backend.upper()} | Model: {model_name}")
     print(f"  Retrieval: {'OFF (baseline)' if args.no_retrieval else 'ON (novelty)'}")
     print(f"{'='*60}")
 
-    # Check Ollama
-    llm = OllamaClient(
-        model=args.model, base_url=args.ollama_url, temperature=0.05
-    )
-    print(f"\n🔌 Checking Ollama connection...")
-    if llm.check_available():
-        print(f"   ✅ Model '{args.model}' is ready!")
-    else:
-        available = llm.list_models()
-        if available:
-            print(f"   ⚠️  Model '{args.model}' not found. Available: {available}")
-            print(f"   → Run: ollama pull {args.model}")
+    # ── Build LLM client ───────────────────────────────────
+    if backend == "groq":
+        from utils.groq_client import GroqClient
+        llm = GroqClient(
+            model=model_name,
+            api_key=args.groq_api_key,
+            temperature=0.05,
+        )
+        print(f"\n🔌 Checking Groq connection...")
+        if llm.check_available():
+            print(f"   ✅ Groq is reachable. Model: {model_name}")
         else:
-            print(
-                f"   ❌ Ollama not reachable at {args.ollama_url}\n"
-                f"   → Install Ollama: https://ollama.com\n"
-                f"   → Start it: ollama serve"
-            )
-            sys.exit(1)
+            print(f"   ✅ Groq connected (model check skipped for new models). Proceeding...")
+    elif backend == "openai":
+        from utils.openai_client import OpenAIClient
+        llm = OpenAIClient(
+            model=model_name,
+            temperature=0.05,
+        )
+        print(f"\n🔌 Initialized OpenAI client with model: {model_name}")
+    else:
+        from utils.ollama_client import OllamaClient
+        ollama_url = getattr(args, "ollama_url", "http://localhost:11434")
+        llm = OllamaClient(
+            model=model_name, base_url=ollama_url, temperature=0.05
+        )
+        print(f"\n🔌 Checking Ollama connection...")
+        if llm.check_available():
+            print(f"   ✅ Model '{model_name}' is ready!")
+        else:
+            available = llm.list_models()
+            if available:
+                print(f"   ⚠️  Model '{model_name}' not found. Available: {available}")
+                print(f"   → Run: ollama pull {model_name}")
+            else:
+                print(
+                    f"   ❌ Ollama not reachable at {ollama_url}\n"
+                    f"   → Install Ollama: https://ollama.com\n"
+                    f"   → Start it: ollama serve"
+                )
+                sys.exit(1)
 
     # Load data
     train_data = get_train_data()

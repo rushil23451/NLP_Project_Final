@@ -26,9 +26,9 @@ from utils.retriever import TFIDFRetriever
 from data.sample_data import NARRATIVE_TAXONOMY, get_narrative_labels
 
 
-SYSTEM_PROMPT = """You are an expert analyst specializing in propaganda detection, 
-media bias analysis, and narrative framing in Indian political news. 
-You analyze articles with precision and provide structured, concise outputs.
+SYSTEM_PROMPT = """You are an expert analyst specializing in propaganda detection, media bias analysis, and narrative framing in political news. 
+Your primary task is to distinguish between the 'author's voice' (the journalist's framing) and 'quoted speech' (what actors in the news say).
+You analyze articles with strict objectivity and provide structured, concise outputs. 
 Always follow the exact output format requested. Be analytical, not political."""
 
 
@@ -42,12 +42,14 @@ class FANTAPipeline:
         llm: OllamaClient,
         retriever: TFIDFRetriever,
         use_retrieval: bool = True,
+        use_critic: bool = True,
         top_k: int = 2,
         verbose: bool = True,
     ):
         self.llm = llm
         self.retriever = retriever
         self.use_retrieval = use_retrieval
+        self.use_critic = use_critic
         self.top_k = top_k
         self.verbose = verbose
 
@@ -77,207 +79,141 @@ class FANTAPipeline:
         few_shot_block = self.retriever.format_examples_for_prompt(
             retrieved, task="bias"
         )
+        top_sim = retrieved[0][1] if retrieved else 0.0
         self._log(
             f"         Retrieved {len(retrieved)} examples "
-            f"(top sim: {retrieved[0][1]:.3f if retrieved else 0:.3f})"
+            f"(top sim: {top_sim:.3f})"
         )
         return few_shot_block, retrieved
 
     # ─────────────────────────────────────────────
-    # HOP 1: NER + Coreference Resolution
+    # HOPS 1-6 (Multi-Hop Architecture + Critic)
     # ─────────────────────────────────────────────
-    def hop1_ner_coref(self, article: str) -> str:
-        """Extract named entities and resolve coreferences."""
-        self._log("  [Hop 1] 🏷️  NER + Coreference Resolution...")
-        prompt = f"""Analyze the following news article and extract:
-1. Named Entities: List all PERSONS, ORGANIZATIONS, LAWS, LOCATIONS, and POLITICAL GROUPS
-2. Coreference Chains: Link pronouns/aliases to their referent entities
+    def hop1_ner(self, article: str) -> List[str]:
+        self._log("  [Hop 1] 🧠 Extracting Entities (NER)...")
+        prompt = f"Article:\n{article}\n\nExtract key entities (Persons, Organizations, Laws) that are central to the article. Note whether the AUTHOR of the article (not the quoted subjects) portrays them favorably, unfavorably, or neutrally.\nReturn exactly this JSON format: {{\"entities\": [\"Entity1 (Role): Author's portrayal\", \"Entity2...\"]}}"
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"entities": {"type": "array", "items": {"type": "string"}}}})
+            return json.loads(re.sub(r"```json|```", "", res).strip()).get("entities", [])
+        except Exception as e:
+            self._log(f"  [Hop 1] ⚠️ JSON parse error or empty: {e}")
+            return []
 
-Article:
-\"\"\"{article}\"\"\"
+    def hop2_relations(self, article: str, entities: List[str]) -> List[str]:
+        self._log("  [Hop 2] 🧠 Extracting Relations...")
+        prompt = f"Article:\n{article}\n\nEntities: {entities}\n\nExtract key relationships and actions between entities. Distinguish between objective facts (e.g., 'A sued B') and authorial framing (e.g., 'A bravely fought against B').\nReturn exactly this JSON format: {{\"relations\": [\"rel1\", \"rel2\"]}}"
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"relations": {"type": "array", "items": {"type": "string"}}}})
+            return json.loads(re.sub(r"```json|```", "", res).strip()).get("relations", [])
+        except Exception as e:
+            self._log(f"  [Hop 2] ⚠️ JSON parse error or empty: {e}")
+            return []
 
-Respond in this exact format:
-PERSONS: [list key individuals]
-ORGANIZATIONS: [list key organizations/parties]
-LAWS/POLICIES: [list any laws, acts, policies mentioned]
-LOCATIONS: [list key locations]
-COREFERENCE_CHAINS: [e.g., "he/him → Person X", "the act → CAA"]"""
+    def hop3_framing(self, article: str, entities: List[str], relations: List[str]) -> str:
+        self._log("  [Hop 3] 🧠 Determining Context Framing...")
+        prompt = f"Article:\n{article}\n\nEntities: {entities}\nRelations: {relations}\n\nDetermine the ideological framing in 2-3 sentences. Focus strictly on the AUTHOR's tone, emphasis, lexical choices (adjectives/adverbs), and what information is highlighted or omitted. Do not confuse quotes from politicians with the author's own bias.\nReturn exactly this JSON format: {{\"framing\": \"your analysis\"}}"
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"framing": {"type": "string"}}})
+            return json.loads(re.sub(r"```json|```", "", res).strip()).get("framing", "")
+        except Exception as e:
+            self._log(f"  [Hop 3] ⚠️ JSON parse error or empty: {e}")
+            return ""
 
-        result = self.llm.generate(prompt, SYSTEM_PROMPT)
-        self._log(f"         Done. ({len(result.split())} words)")
-        return result
+    def hop4_bias(self, article: str, framing: str, few_shot_block: str) -> str:
+        self._log("  [Hop 4] 🧠 Classifying Bias (with Retrieval Novlety)...")
+        note = f"\n[NOVELTY: Retrieved Similar Bias Examples]\n{few_shot_block}\n" if few_shot_block else ""
+        prompt = f"""Article:\n{article}\n{note}
+Framing Analysis: {framing}
 
-    # ─────────────────────────────────────────────
-    # HOP 2: Entity-Relation Extraction
-    # ─────────────────────────────────────────────
-    def hop2_entity_relations(self, article: str, ner_output: str) -> str:
-        """Extract relationships between key entities."""
-        self._log("  [Hop 2] 🔗 Entity-Relation Extraction...")
-        prompt = f"""Given the article and entity list below, extract key ENTITY-RELATION-ENTITY triples.
-Focus on: supports, opposes, blames, defends, victimizes, legitimizes, delegitimizes.
+IDEOLOGICAL BIAS DEFINITIONS AND CLASSIFICATION RULES:
+- Neutral: Journalistic, objective reporting. States facts, events, and appropriately attributes quotes (e.g., 'Minister X stated Y') without the author endorsing those claims. Offers balanced coverage or straightforward, unembellished factual delivery. (CRITICAL RULE: Merely reporting on a government action or policy does NOT make an article Pro-Govt. Merely reporting on an opposition protest does NOT make it Pro-Opp).
+- Pro-Govt: The author's voice actively defends, praises, or promotes the ruling government/policies. The author uses supportive adjectives for government actions, downplays criticism, or heavily relies on government sources as absolute "truth" while marginalizing opposition.
+- Pro-Opp: The author's voice actively champions opposition, liberal, or activist stances. The author uses critical/attacking adjectives toward the ruling party, amplifies government failures, and legitimizes dissenting voices while treating government claims with skepticism.
 
-Article:
-\"\"\"{article}\"\"\"
+Determine the BIAS based strictly on the author's tone and framing, not the events being reported.
+Return exactly this JSON format: {{"bias": "BiasLabel"}} (Choose from: Pro-Govt, Pro-Opp, Neutral)"""
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"bias": {"type": "string", "enum": ["Pro-Govt", "Pro-Opp", "Neutral"]}}})
+            
+            # Make parsing more robust against case errors
+            parsed = json.loads(re.sub(r"```json|```", "", res).strip())
+            # Search for anything that looks like the predicted bias if the exact key is missing
+            if "bias" in parsed: return parsed["bias"]
+            if "BIAS" in parsed: return parsed["BIAS"]
+            for v in parsed.values():
+                if v in ["Pro-Govt", "Pro-Opp", "Neutral"]: return v
+                
+            return parsed.get("bias", "Neutral")
+        except Exception as e:
+            self._log(f"  [Hop 4] ⚠️ ERROR: Model output could not be parsed: {e}")
+            # Try naive text matching if JSON completely fails
+            res_str = str(res) if 'res' in locals() else ""
+            if "Pro-Govt" in res_str: return "Pro-Govt"
+            if "Pro-Opp" in res_str: return "Pro-Opp"
+            return "Neutral"
 
-Entities identified:
-{ner_output}
-
-List up to 5 most important entity-relation triples in format:
-[Entity A] → [Relation] → [Entity B]
-Example: [Government] → [defends] → [CAA]
-Example: [Opposition] → [blames] → [Government]"""
-
-        result = self.llm.generate(prompt, SYSTEM_PROMPT)
-        self._log(f"         Done. ({len(result.split())} words)")
-        return result
-
-    # ─────────────────────────────────────────────
-    # HOP 3: Context Framing
-    # ─────────────────────────────────────────────
-    def hop3_context_framing(
-        self, article: str, ner_output: str, relations: str
-    ) -> str:
-        """Determine ideological framing patterns."""
-        self._log("  [Hop 3] 🖼️  Context Framing Analysis...")
-        prompt = f"""Analyze how different actors and institutions are framed ideologically in this article.
-Consider: tone, emphasis, moral positioning, who is portrayed positively vs negatively,
-what is legitimized vs delegitimized, and what emotional valence is attached to each entity.
-
-Article:
-\"\"\"{article}\"\"\"
-
-Entities: {ner_output[:500]}
-Relations: {relations}
-
-Describe the FRAMING in 3-5 sentences. Focus on:
-- Which side (government/opposition/protesters) is framed favorably?  
-- What tone is used (moral outrage, celebration, suspicion, sympathy)?
-- Are any groups portrayed as victims, heroes, villains, or threats?
-- What is the dominant communicative intent (legitimize, delegitimize, vilify, glorify)?"""
-
-        result = self.llm.generate(prompt, SYSTEM_PROMPT)
-        self._log(f"         Done. ({len(result.split())} words)")
-        return result
-
-    # ─────────────────────────────────────────────
-    # HOP 4: Article-Bias Classification
-    # ─────────────────────────────────────────────
-    def hop4_bias_classification(
-        self,
-        article: str,
-        framing: str,
-        few_shot_block: str = "",
-    ) -> str:
-        """Classify article bias using context framing + retrieved examples."""
-        self._log("  [Hop 4] ⚖️  Article-Bias Classification...")
-
-        retrieval_note = ""
-        if few_shot_block and self.use_retrieval:
-            retrieval_note = f"""
-[NOVELTY: Retrieved Similar Examples for Reference]
-{few_shot_block}
-Use these examples to calibrate your classification.
-"""
-
-        prompt = f"""Based on the article and its framing analysis, classify the IDEOLOGICAL BIAS.
-
-Labels:
-- Pro-Govt: Article aligns with government/nationalist/conservative perspective
-- Pro-Opp: Article aligns with opposition/liberal/activist perspective questioning govt
-- Neutral: Balanced factual reporting without ideological lean
-
-Article:
-\"\"\"{article}\"\"\"
-
-Framing Analysis:
-{framing}
-{retrieval_note}
-Respond with EXACTLY one of: Pro-Govt | Pro-Opp | Neutral
-Then on the next line, give a 1-sentence justification.
-
-FORMAT:
-BIAS: <label>
-REASON: <one sentence>"""
-
-        result = self.llm.generate(prompt, SYSTEM_PROMPT)
-        bias = self._parse_label(result, "BIAS:", ["Pro-Govt", "Pro-Opp", "Neutral"])
-        self._log(f"         Predicted Bias: {bias}")
-        return result, bias
-
-    # ─────────────────────────────────────────────
-    # HOP 5: Fine-Grained Narrative Classification
-    # ─────────────────────────────────────────────
-    def hop5_narrative_classification(
-        self,
-        article: str,
-        framing: str,
-        bias: str,
-        event: str,
-        retrieved: List,
-    ) -> Tuple[str, List[str]]:
-        """Classify fine-grained narrative using bias-restricted taxonomy."""
-        self._log("  [Hop 5] 📖 Fine-Grained Narrative Classification...")
-
+    def hop5_narratives(self, article: str, event: str, bias: str) -> List[str]:
+        self._log("  [Hop 5] 🧠 Classifying Narratives...")
+        
+        # Avoid short-circuiting on Neutral. Provide all possible event narratives.
         if bias == "Neutral":
-            self._log("         Skipped (Neutral article has no narrative)")
-            return "Neutral article — no narrative classification", []
+            labels = get_narrative_labels(event, "Pro-Govt") + get_narrative_labels(event, "Pro-Opp")
+        else:
+            labels = get_narrative_labels(event, bias)
+            
+        if not labels:
+            return []
+            
+        taxonomy_info = "\n".join([f" - {l}" for l in labels])
+        
+        prompt = f"""Article:\n{article}\n\nEvent: {event}\nPredicted Bias: {bias}\n
+NARRATIVE TAXONOMY:
+{taxonomy_info}
 
-        narrative_labels = get_narrative_labels(event, bias)
-        if not narrative_labels:
-            return "No narrative labels available for this event/bias", []
+Choose 1-3 NARRATIVES exactly from the taxonomy list that are actively promoted by the article's framing. 
+Consider if the narrative is just mentioned vs. actually pushed by the author. If none apply or it's just factual reporting, return an empty list.
+Return exactly this JSON format: {{"narratives": ["narrative1", "narrative2"]}}"""
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"narratives": {"type": "array", "items": {"type": "string"}}}})
+            return json.loads(re.sub(r"```json|```", "", res).strip()).get("narratives", [])
+        except Exception as e:
+            self._log(f"  [Hop 5] ⚠️ JSON parse error or empty: {e}")
+            return []
 
-        # Build narrative few-shot block from retrieved examples
-        narrative_examples = ""
-        if self.use_retrieval and retrieved:
-            narrative_examples = self.retriever.format_examples_for_prompt(
-                retrieved, task="narrative"
-            )
-
-        labels_str = "\n".join(
-            f"  {i+1}. {label}" for i, label in enumerate(narrative_labels)
-        )
-        prompt = f"""The following article has been classified as {bias} regarding the {event} event.
-Your task is to identify the DOMINANT NARRATIVE FRAME(S) from the taxonomy below.
-
-NARRATIVE TAXONOMY ({bias} - {event}):
-{labels_str}
-
-Article:
-\"\"\"{article}\"\"\"
-
-Framing Context:
-{framing}
-{narrative_examples if self.use_retrieval else ''}
-Guidelines:
-- Select 1-3 narrative labels that best describe the article's dominant storyline
-- Look for: legitimization (justifying one side) or delegitimization (attacking the other side)
-- Base it on the overall framing, not isolated quotes
-
-Respond in FORMAT:
-NARRATIVES: [Label 1], [Label 2] (use exact label names from the taxonomy above)
-REASONING: <2 sentences explaining your choice>"""
-
-        result = self.llm.generate(prompt, SYSTEM_PROMPT)
-        narratives = self._parse_narratives(result, narrative_labels)
-        self._log(f"         Predicted Narratives: {narratives}")
-        return result, narratives
+    def hop6_critic(self, article: str, event: str, bias: str, narratives: List[str]) -> List[str]:
+        self._log("  [Hop 6] 🔍 Self-Reflection Critic...")
+        if not narratives:
+            return []
+            
+        all_possible_narrs = []
+        for b_type in ["Pro-Govt", "Pro-Opp"]:
+            all_possible_narrs.extend(get_narrative_labels(event, b_type))
+            
+        prompt = f"""Article:\n{article}\n\nYou previously classified these narratives: {narratives}
+Read the article again. Focus on the AUTHOR's framing, not quoted speech. Does the AUTHOR's framing actively promote these narratives? If yes, keep them. If it is a hallucination, merely objective facts, or only found in a quote, discard them.
+Return the final verified narratives strictly matching the labels. Do not invent new narrative labels.
+Return exactly this JSON format: {{"verified_narratives": ["verified_narrative1"]}}"""
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"verified_narratives": {"type": "array", "items": {"type": "string"}}}})
+            raw_narrs = json.loads(re.sub(r"```json|```", "", res).strip()).get("verified_narratives", [])
+            
+            clean_narrs = []
+            for raw in raw_narrs:
+                raw_lower = str(raw).lower().strip()
+                for valid in all_possible_narrs:
+                    if raw_lower == valid.lower().strip() and valid not in clean_narrs:
+                        clean_narrs.append(valid)
+            return clean_narrs
+        except Exception as e:
+            self._log(f"  [Hop 6] ⚠️ Critic encountered error: {e}, falling back to unverified narratives.")
+            return narratives # Fallback to hop 5 output
 
     # ─────────────────────────────────────────────
     # Main Pipeline Entry
     # ─────────────────────────────────────────────
     def classify(self, article: str, event: str) -> Dict:
-        """
-        Run the full FANTA pipeline on a single article.
-
-        Args:
-            article: Raw article text
-            event: "CAA" or "Farmers"
-
-        Returns:
-            Dictionary with all hop outputs and final predictions
-        """
         self._log(f"\n{'='*60}")
-        self._log(f"🚀 FANTA Pipeline | Event: {event}")
+        self._log(f"🚀 FANTA Pipeline (Multi-Hop + Critic) | Event: {event}")
         self._log(f"{'='*60}")
         self._log(f"Article preview: {article[:120]}...")
 
@@ -298,65 +234,30 @@ REASONING: <2 sentences explaining your choice>"""
             ],
         }
 
-        # Hop 1: NER + Coreference
-        ner_output = self.hop1_ner_coref(article)
-        results["hops"]["ner_coref"] = ner_output
+        # Multi-Hop Execution
+        entities = self.hop1_ner(article)
+        relations = self.hop2_relations(article, entities)
+        framing = self.hop3_framing(article, entities, relations)
+        bias = self.hop4_bias(article, framing, few_shot_block)
+        narratives = self.hop5_narratives(article, event, bias)
+        
+        if self.use_critic:
+            final_narratives = self.hop6_critic(article, event, bias, narratives)
+        else:
+            final_narratives = narratives
+            
+        if not final_narratives:
+            final_narratives = ["No Narrative"]
 
-        # Hop 2: Entity Relations
-        relations = self.hop2_entity_relations(article, ner_output)
-        results["hops"]["entity_relations"] = relations
-
-        # Hop 3: Context Framing
-        framing = self.hop3_context_framing(article, ner_output, relations)
+        # Mapping to format evaluated by Evaluator.py
+        results["hops"]["ner_coref"] = ", ".join(entities)
+        results["hops"]["entity_relations"] = ", ".join(relations)
         results["hops"]["context_framing"] = framing
+        results["hops"]["bias_raw"] = bias
+        results["hops"]["narrative_raw"] = str(final_narratives)
 
-        # Hop 4: Bias Classification
-        bias_raw, bias = self.hop4_bias_classification(
-            article, framing, few_shot_block
-        )
-        results["hops"]["bias_raw"] = bias_raw
         results["predicted_bias"] = bias
+        results["predicted_narratives"] = final_narratives
 
-        # Hop 5: Narrative Classification
-        narrative_raw, narratives = self.hop5_narrative_classification(
-            article, framing, bias, event, retrieved
-        )
-        results["hops"]["narrative_raw"] = narrative_raw
-        results["predicted_narratives"] = narratives
-
-        self._log(f"\n✅ Done! Bias={bias} | Narratives={narratives}")
+        self._log(f"\n✅ Done! Bias={bias} | Narratives={final_narratives}")
         return results
-
-    # ─────────────────────────────────────────────
-    # Parsing helpers
-    # ─────────────────────────────────────────────
-    def _parse_label(self, text: str, prefix: str, valid_labels: List[str]) -> str:
-        """Extract a classification label from LLM output."""
-        for line in text.split("\n"):
-            if prefix.lower() in line.lower():
-                for label in valid_labels:
-                    if label.lower() in line.lower():
-                        return label
-        # Fallback: search entire text
-        for label in valid_labels:
-            if label.lower() in text.lower():
-                return label
-        return "Neutral"
-
-    def _parse_narratives(self, text: str, valid_labels: List[str]) -> List[str]:
-        """Extract narrative labels from LLM output."""
-        found = []
-        # Look for NARRATIVES: line
-        for line in text.split("\n"):
-            if "narratives:" in line.lower():
-                for label in valid_labels:
-                    if label.lower() in line.lower():
-                        found.append(label)
-
-        # Fallback: scan entire text
-        if not found:
-            for label in valid_labels:
-                if label.lower() in text.lower():
-                    found.append(label)
-
-        return list(dict.fromkeys(found))  # deduplicate preserving order

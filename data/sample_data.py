@@ -6,58 +6,62 @@ Format mirrors the real INDI-PROP annotation schema.
 
 NARRATIVE_TAXONOMY = {
     "CAA": {
-        "Pro-Govt": [
+        "Pro-Govt": [  # dataset Bias == "right"
             "Glorification of CAA",
             "Glorification of the central government",
             "Vilification of the opposition",
             "Opposition spreading misinformation and fear",
-            "Anti-CAA protests are a pre-planned and funded conspiracy",
-            "Framing Anti-CAA protests as Subversive, Anti-Hindu, or Misguided",
+            "Anti-CAA Protests Are a Pre-Planned and Funded Conspiracy",  # fixed casing
+            "Framing Anti-CAA Protests as SAM",  # dataset abbreviation for "Subversive, Anti-Hindu, or Misguided"
             "Delegitimization of Critics",
         ],
-        "Pro-Opp": [
+        "Pro-Opp": [  # dataset Bias == "left"
             "Vilification of CAA",
             "Vilification of the central government",
-            "Glorifying Anti-CAA protesters",
-            "Framing Anti-CAA protesters as victims",
+            "Glorifying Anti-CAA Protesters",
+            "Framing Anti-CAA Protesters as Victims",
         ],
     },
-    "Farmers": {
-        "Pro-Govt": [
+    "Farmers Protest": {  # fixed: must match dataset Event column exactly
+        "Pro-Govt": [  # dataset Bias == "right"
             "Glorification of the central government",
             "Vilification of the opposition",
-            "Justifying farm laws by critiquing current policies",
-            "Criticizing global figures and celebrities",
+            "Justifying Farm Laws by Critiquing Current Policies",
+            "Criticising Global Figures and Celebrities",  # fixed: British spelling
         ],
-        "Pro-Opp": [
+        "Pro-Opp": [  # dataset Bias == "left"
             "Vilification of the central government",
-            "Depicting farmers as victims",
-            "Framing Anti-Farm Law protests as subversive",
-            "Accusing media and government of manipulation",
-            "Emphasizing global and celebrity endorsements",
+            "Depicting Farmers as Victims",
+            "Framing Anti-Farm Law Protests as Subversive",  # fixed casing
+            "Accusing Media and Government of Manipulation",
+            "Emphasizing Global and Celebrity Endorsements",
         ],
     },
 }
 
+# Technique names match paper Table (coarse categories) but fine-grained
+# names are aligned to the actual dataset labels for preprocessing/matching.
 COARSE_TECHNIQUES = {
     "G1: Emotional Manipulation": [
-        "Appeal to Emotion, Fear, Prejudice",
+        "Appeal to emotion/fear/prejudice",       # fixed: slash-form as in dataset
         "Loaded Language",
         "Flag-Waving",
         "Name Calling and Labeling",
-        "Glittering Generalities",
+        "Glittering Generalities (Virtue)",       # fixed: added (Virtue)
         "Slogans",
     ],
     "G2: Distraction and Misdirection": [
         "Red Herring",
         "Whataboutism",
-        "Obfuscation, intentional vagueness",
+        "Obfuscation",                            # fixed: dataset splits "Obfuscation, intentional
+        "vagueness",                              #   vagueness" into 3 comma-tokens; treat separately
+        "confusion",                              #   when parsing CSV, or normalize at ingestion
         "Straw Man",
     ],
     "G3: Simplistic Thinking": [
         "Causal Oversimplification",
         "Black-and-white Fallacy",
-        "Thought-Terminating Clichés",
+        "Thought-terminating Cliches",            # fixed: lowercase + no accent
         "Assertion",
     ],
     "G4: Attack and Defamation": [
@@ -75,9 +79,19 @@ COARSE_TECHNIQUES = {
     ],
     "G7: Undermining Trust": [
         "Doubt",
-        "Obfuscation, intentional vagueness",
+        "Obfuscation",                            # same split tokens as G2
+        "vagueness",
+        "confusion",
     ],
 }
+
+# Normalization helper — call this when reading technique strings from CSV
+# to collapse the 3-token split back into the canonical single label
+def normalize_technique(t: str) -> str:
+    t = t.strip()
+    if t in ("Obfuscation", "vagueness", "confusion"):
+        return "Obfuscation, intentional vagueness"
+    return t
 
 # Sample articles for demo/testing (replace with real INDI-PROP data)
 SAMPLE_ARTICLES = [
@@ -302,11 +316,77 @@ SAMPLE_ARTICLES = [
 ]
 
 
+import csv
+import os
+
+BIAS_MAP = {"right": "Pro-Govt", "left": "Pro-Opp", "Neutral": "Neutral"}
+
+# Gather exact taxonomy strings to map ground truth accurately case-wise
+ALL_NARRATIVES = []
+for ev in NARRATIVE_TAXONOMY.values():
+    for bias in ev.values():
+        ALL_NARRATIVES.extend(bias)
+
+def _load_csv(filepath, limit=None):
+    data = []
+    if not os.path.exists(filepath):
+        print(f"Warning: {filepath} not found. Falling back to standard SAMPLE_ARTICLES.")
+        return []
+    with open(filepath, 'r', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            if limit and len(data) >= limit:
+                break
+            raw_bias = row.get("Bias", "Neutral").strip()
+            bias = BIAS_MAP.get(raw_bias, "Neutral")
+            
+            techs = [normalize_technique(x) for x in row.get("FineGrain_Techniques", "").split(',') if x.strip()]
+            # Deduplicate techniques that folded into the same normalized string
+            techs = list(dict.fromkeys(techs))
+            
+            raw_narrs = [x.strip() for x in row.get("Narrative", "").split(',')]
+            
+            # Map ground truth narratives tightly to the Taxonomy to avoid case/grammar mismatches
+            clean_narrs = []
+            for n in raw_narrs:
+                if not n or n.lower() == "no narrative":
+                    continue
+                # Special handler for SAM
+                if "SAM" in n:
+                    clean_narrs.append("Framing Anti-CAA Protests as SAM")
+                    continue
+                
+                # Match to exact taxonomy casing
+                for valid in set(ALL_NARRATIVES):
+                    if n.lower() == valid.lower() or n.lower() in valid.lower() or valid.lower() in n.lower():
+                        if valid not in clean_narrs:
+                            clean_narrs.append(valid)
+                            
+            if not clean_narrs and bias == "Neutral":
+                clean_narrs = ["No Narrative"]
+            
+            data.append({
+                "id": row.get("IndexCustom", ""),
+                "event": row.get("Event", ""),
+                "text": row.get("Article", ""),
+                "bias": bias,
+                "narratives": clean_narrs,
+                "techniques": [x for x in techs if x],
+            })
+    return data
+
+
 def get_train_data():
+    data = _load_csv('data/train.csv')
+    if data:
+        return data
     return [a for a in SAMPLE_ARTICLES if a["split"] == "train"]
 
 
 def get_test_data():
+    data = _load_csv('data/test.csv')
+    if data:
+        return data
     return [a for a in SAMPLE_ARTICLES if a["split"] == "test"]
 
 

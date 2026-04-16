@@ -33,29 +33,31 @@ class OllamaClient:
         self.timeout = timeout
         self.temperature = temperature
 
-    def _call(self, prompt: str, system: str = "") -> str:
+    def _call(self, prompt: str, system: str = "", response_format: Optional[dict] = None) -> str:
         """Make a single call to Ollama generate endpoint."""
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        payload = json.dumps(
-            {
-                "model": self.model,
-                "messages": messages,
-                "stream": False,
-                "options": {
-                    "temperature": self.temperature,
-                    "top_p": 0.9,
-                    "num_predict": 1024,
-                },
-            }
-        ).encode("utf-8")
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "temperature": self.temperature,
+                "top_p": 0.9,
+                "num_predict": 1024,
+            },
+        }
+        if response_format:
+            payload["format"] = response_format
+
+        payload_bytes = json.dumps(payload).encode("utf-8")
 
         req = urllib.request.Request(
             f"{self.base_url}/api/chat",
-            data=payload,
+            data=payload_bytes,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -77,12 +79,13 @@ class OllamaClient:
         prompt: str,
         system: str = "",
         retries: int = 2,
+        response_format: Optional[dict] = None,
     ) -> str:
         """Generate with retries on transient failures."""
         last_err = None
         for attempt in range(retries + 1):
             try:
-                return self._call(prompt, system)
+                return self._call(prompt, system, response_format)
             except ConnectionError:
                 raise
             except Exception as e:

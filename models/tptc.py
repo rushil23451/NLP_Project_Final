@@ -9,6 +9,7 @@ for improved coarse-to-fine mapping.
 """
 
 import re
+import json
 from typing import Dict, List, Tuple
 
 from utils.ollama_client import OllamaClient
@@ -43,131 +44,96 @@ class TPTCPipeline:
             print(msg)
 
     # ─────────────────────────────────────────────
-    # STAGE 1: Coarse-Grained Classification
+    # HOPS 1-3 (Two-Stage Architecture + Critic)
     # ─────────────────────────────────────────────
-    def stage1_coarse_classification(
-        self, article: str, retrieved_examples: str = ""
-    ) -> Tuple[str, List[str]]:
-        """
-        Classify article into coarse persuasion categories.
-        Returns raw output and list of detected coarse categories.
-        """
-        self._log("  [Stage 1] 🎯 Coarse Persuasion Classification...")
-
-        coarse_labels = list(COARSE_TECHNIQUES.keys())
-        labels_str = "\n".join(f"  - {label}" for label in coarse_labels)
-
-        retrieval_block = ""
-        if self.use_retrieval and retrieved_examples:
-            retrieval_block = f"""
-[Retrieved Similar Examples with Technique Labels]
-{retrieved_examples}
-"""
-
-        prompt = f"""Analyze the following article for persuasion techniques.
-First, identify which COARSE PERSUASION CATEGORIES are present.
-
+    def hop1_coarse(self, article: str, retrieved_examples: str) -> List[str]:
+        self._log("  [Hop 1] 🔬 Classifying Coarse Categories...")
+        coarse_list = list(COARSE_TECHNIQUES.keys())
+        
+        note = f"\n[NOVELTY: Retrieved Similar Examples]\n{retrieved_examples}\n" if self.use_retrieval and retrieved_examples else ""
+        prompt = f"""Article:\n{article}\n{note}
 COARSE CATEGORIES:
-{labels_str}
+{coarse_list}
 
-Category Definitions:
-- G1: Emotional Manipulation — Appeals to fear, pride, or strong emotions
-- G2: Distraction and Misdirection — Changing topic, irrelevant analogies
-- G3: Simplistic Thinking — Oversimplification, false dichotomies
-- G4: Attack and Defamation — Direct attacks on credibility or character
-- G5: Manipulation through Popularity — Authority figures, bandwagon
-- G6: Misrepresentation and Distortion — Strawman arguments, exaggeration
-- G7: Undermining Trust — Creating doubt, vagueness, obfuscation
-{retrieval_block}
-Article:
-\"\"\"{article}\"\"\"
+Identify 0-4 COARSE CATEGORIES present in the article from the list above. If the article is purely factual or lacks manipulative logic, return an empty array.
+Return exactly this JSON format: {{"coarse_categories": ["cat1", "cat2"]}}"""
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"coarse_categories": {"type": "array", "items": {"type": "string"}}}})
+            return json.loads(re.sub(r"```json|```", "", res).strip()).get("coarse_categories", [])
+        except Exception as e:
+            self._log(f"  [Hop 1] ⚠️ JSON parse error or empty: {e}")
+            return []
 
-List ALL coarse categories present (1-4 expected). For each, quote the SHORT TEXT SPAN that triggered it.
-
-FORMAT:
-COARSE_CATEGORIES: [G1: Emotional Manipulation], [G3: Simplistic Thinking] (example)
-SPANS:
-G1: "exact short span from article"
-G3: "exact short span from article"
-"""
-
-        result = self.llm.generate(prompt, SYSTEM_PROMPT)
-        coarse_cats = self._parse_coarse_categories(result, coarse_labels)
-        self._log(f"         Detected {len(coarse_cats)} coarse categories: {coarse_cats}")
-        return result, coarse_cats
-
-    # ─────────────────────────────────────────────
-    # STAGE 2: Fine-Grained Classification
-    # ─────────────────────────────────────────────
-    def stage2_fine_classification(
-        self, article: str, coarse_categories: List[str]
-    ) -> Tuple[str, List[str]]:
-        """
-        For each detected coarse category, identify fine-grained techniques.
-        Only considers techniques within the relevant coarse category subset.
-        """
-        self._log("  [Stage 2] 🔬 Fine-Grained Technique Classification...")
-
+    def hop2_fine(self, article: str, coarse_categories: List[str]) -> List[str]:
+        self._log("  [Hop 2] 🔬 Classifying Fine Techniques...")
         if not coarse_categories:
-            return "No coarse categories detected", []
+            return []
+            
+        taxonomy_info = ""
+        for c in coarse_categories:
+            if c in COARSE_TECHNIQUES:
+                taxonomy_info += f"\n{c}:\n" + "\n".join([f" - {t}" for t in COARSE_TECHNIQUES[c]])
+                
+        prompt = f"""Article:\n{article}\n
+Detected Coarse Categories: {coarse_categories}
 
-        # Build targeted fine-grained label list
-        candidate_techniques = []
-        for cat in coarse_categories:
-            candidate_techniques.extend(COARSE_TECHNIQUES.get(cat, []))
-        candidate_techniques = list(dict.fromkeys(candidate_techniques))  # dedup
+FINE TECHNIQUES TAXONOMY for these categories:
+{taxonomy_info}
 
-        if not candidate_techniques:
-            return "No candidate techniques found", []
+Identify the specific FINE TECHNIQUES from the taxonomy above that appear in the article. Extract 1-5 techniques.
+Return exactly this JSON format: {{"fine_techniques": ["tech1", "tech2"]}}"""
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"fine_techniques": {"type": "array", "items": {"type": "string"}}}})
+            return json.loads(re.sub(r"```json|```", "", res).strip()).get("fine_techniques", [])
+        except Exception as e:
+            self._log(f"  [Hop 2] ⚠️ JSON parse error or empty: {e}")
+            return []
 
-        techniques_str = "\n".join(
-            f"  {i+1}. {tech}" for i, tech in enumerate(candidate_techniques)
-        )
+    def hop3_critic(self, article: str, fine_techniques: List[str]) -> List[str]:
+        self._log("  [Hop 3] 🔍 Self-Reflection Critic...")
+        if not fine_techniques:
+            return []
+            
+        all_possible_techs = []
+        for fines in COARSE_TECHNIQUES.values():
+            all_possible_techs.extend(fines)
+            
+        prompt = f"""Article:\n{article}\n
+You previously identified these propaganda techniques: {fine_techniques}
 
-        prompt = f"""You previously identified these coarse persuasion categories in the article:
-{', '.join(coarse_categories)}
-
-Now identify the SPECIFIC fine-grained techniques from this narrowed list:
-{techniques_str}
-
-Article:
-\"\"\"{article}\"\"\"
-
-For each technique detected, briefly explain WHY with a quote from the article.
-
-FORMAT:
-TECHNIQUES: [Technique Name 1], [Technique Name 2], ...
-EVIDENCE:
-- Technique Name 1: "quote" — explanation
-- Technique Name 2: "quote" — explanation"""
-
-        result = self.llm.generate(prompt, SYSTEM_PROMPT)
-        fine_techniques = self._parse_fine_techniques(result, candidate_techniques)
-        self._log(f"         Detected techniques: {fine_techniques}")
-        return result, fine_techniques
+Verify each technique. Does the text contain explicitly manipulative logic for it? If it is just factual reporting, discard it.
+Return the final verified techniques strictly matching the list names.
+Return exactly this JSON format: {{"verified_techniques": ["verified_tech1"]}}"""
+        
+        try:
+            res = self.llm.generate(prompt, SYSTEM_PROMPT, response_format={"type": "object", "properties": {"verified_techniques": {"type": "array", "items": {"type": "string"}}}})
+            raw_techs = json.loads(re.sub(r"```json|```", "", res).strip()).get("verified_techniques", [])
+            
+            final_techniques = []
+            for raw in raw_techs:
+                for valid in all_possible_techs:
+                    if valid.lower() in str(raw).lower() and valid not in final_techniques:
+                        final_techniques.append(valid)
+            return final_techniques
+        except Exception as e:
+            self._log(f"  [Hop 3] ⚠️ JSON parse error or empty: {e}")
+            return fine_techniques
 
     # ─────────────────────────────────────────────
     # Main Pipeline Entry
     # ─────────────────────────────────────────────
     def classify(self, article: str) -> Dict:
         """
-        Run full TPTC pipeline on a single article.
-
-        Args:
-            article: Raw article text
-
-        Returns:
-            Dictionary with stage outputs and final technique predictions
+        Run full TPTC pipeline on a single article using the new Multi-Hop architecture.
         """
         self._log(f"\n{'='*60}")
-        self._log("🔍 TPTC Pipeline — Persuasive Technique Classification")
+        self._log("🔍 TPTC Pipeline (Two-Stage + Critic)")
         self._log(f"{'='*60}")
 
-        results = {"article": article, "stages": {}}
+        results = {"article": article, "hops": {}}
 
-        # Retrieve examples for technique few-shot
+        # Novelty: Retrieve similar annotated examples
         retrieved_examples = ""
-        retrieved_raw = []
         if self.use_retrieval:
             self._log("  [Hop 0] 🔍 Retrieving similar examples for techniques...")
             retrieved = self.retriever.retrieve(article, top_k=self.top_k)
@@ -183,57 +149,16 @@ EVIDENCE:
                 retrieved, task="technique"
             )
 
-        results["stages"]["retrieval"] = {"retrieved_examples": retrieved_raw}
+        results["hops"]["retrieval"] = {"retrieved_examples": retrieved_raw}
 
-        # Stage 1: Coarse classification
-        coarse_raw, coarse_cats = self.stage1_coarse_classification(
-            article, retrieved_examples
-        )
-        results["stages"]["coarse"] = {
-            "raw_output": coarse_raw,
-            "detected_categories": coarse_cats,
-        }
+        # Multi-Hop Execution
+        coarse_cats = self.hop1_coarse(article, retrieved_examples)
+        fine_techs = self.hop2_fine(article, coarse_cats)
+        final_techs = self.hop3_critic(article, fine_techs)
 
-        # Stage 2: Fine-grained classification
-        fine_raw, fine_techniques = self.stage2_fine_classification(
-            article, coarse_cats
-        )
-        results["stages"]["fine"] = {
-            "raw_output": fine_raw,
-            "detected_techniques": fine_techniques,
-        }
+        results["hops"]["coarse_categories"] = str(coarse_cats)
+        results["hops"]["fine_techniques_raw"] = str(fine_techs)
+        results["predicted_techniques"] = final_techs
 
-        results["predicted_techniques"] = fine_techniques
-        self._log(f"\n✅ Done! Techniques={fine_techniques}")
+        self._log(f"\n✅ Done! Techniques={final_techs}")
         return results
-
-    # ─────────────────────────────────────────────
-    # Parsing helpers
-    # ─────────────────────────────────────────────
-    def _parse_coarse_categories(
-        self, text: str, valid_labels: List[str]
-    ) -> List[str]:
-        found = []
-        for label in valid_labels:
-            if label.lower() in text.lower():
-                found.append(label)
-        return found
-
-    def _parse_fine_techniques(
-        self, text: str, candidate_techniques: List[str]
-    ) -> List[str]:
-        found = []
-        # Check TECHNIQUES: line first
-        for line in text.split("\n"):
-            if "techniques:" in line.lower():
-                for tech in candidate_techniques:
-                    if tech.lower() in line.lower():
-                        found.append(tech)
-
-        # Fallback: search entire text
-        if not found:
-            for tech in candidate_techniques:
-                if tech.lower() in text.lower():
-                    found.append(tech)
-
-        return list(dict.fromkeys(found))

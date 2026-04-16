@@ -9,6 +9,10 @@ Also computes confusion matrix and per-class breakdown.
 
 from typing import List, Dict, Set
 from collections import defaultdict
+import os
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import confusion_matrix
 
 
 def precision_recall_f1(tp: int, fp: int, fn: int) -> tuple:
@@ -202,34 +206,108 @@ class Evaluator:
         }
 
     def print_results(self, results: Dict, task_name: str = "Task"):
-        print(f"\n{'='*55}")
-        print(f"  📊 {task_name} Evaluation Results")
-        print(f"{'='*55}")
+        output = []
+        output.append(f"\n{'='*55}")
+        output.append(f"  📊 {task_name} Evaluation Results")
+        output.append(f"{'='*55}")
         if "accuracy" in results:
-            print(f"  Accuracy:  {results['accuracy']:.3f}")
-        print(f"  {'Metric':<12} {'Precision':>10} {'Recall':>10} {'F1':>10}")
-        print(f"  {'-'*42}")
+            output.append(f"  Accuracy:  {results['accuracy']:.3f}")
+        output.append(f"  {'Metric':<12} {'Precision':>10} {'Recall':>10} {'F1':>10}")
+        output.append(f"  {'-'*42}")
         for level in ["micro", "macro", "weighted"]:
             if level in results:
                 m = results[level]
-                print(
+                output.append(
                     f"  {level.capitalize():<12} "
                     f"{m['precision']:>10.3f} "
                     f"{m['recall']:>10.3f} "
                     f"{m['f1']:>10.3f}"
                 )
         if "mean_jaccard" in results:
-            print(f"\n  Mean Jaccard Similarity: {results['mean_jaccard']:.3f}")
-        print(f"\n  Per-Class Breakdown:")
-        print(f"  {'Label':<45} {'P':>6} {'R':>6} {'F1':>6} {'Sup':>5}")
-        print(f"  {'-'*68}")
+            output.append(f"\n  Mean Jaccard Similarity: {results['mean_jaccard']:.3f}")
+        output.append(f"\n  Per-Class Breakdown:")
+        output.append(f"  {'Label':<45} {'P':>6} {'R':>6} {'F1':>6} {'Sup':>5}")
+        output.append(f"  {'-'*68}")
         for label, m in results.get("per_class", {}).items():
             label_str = (label[:42] + "..") if len(label) > 44 else label
-            print(
+            output.append(
                 f"  {label_str:<45} "
                 f"{m['precision']:>6.3f} "
                 f"{m['recall']:>6.3f} "
                 f"{m['f1']:>6.3f} "
                 f"{m['support']:>5}"
             )
-        print(f"{'='*55}")
+        output.append(f"{'='*55}")
+        
+        final_text = "\n".join(output)
+        print(final_text)
+        self._append_to_results_file(final_text)
+
+    def print_comparative_table(self, caa_results: Dict, farmers_results: Dict, model_name: str, task_name: str):
+        """Format metrics side-by-side like the paper's Tables 6 and 7."""
+        output = []
+        output.append(f"\n{'-'*110}")
+        output.append(f"  Table: {task_name}: Comparative Results")
+        output.append(f"{'-'*110}")
+        farmers_title = "Farmer's Protest"
+        output.append(f"  {'':<30} | {'CAA':^36} | {farmers_title:^36}")
+        output.append(f"  {'Prompt Settings':<30} | {'Micro':^10} {'Macro':^12} {'Weighted':^12} | {'Micro':^10} {'Macro':^12} {'Weighted':^12}")
+        output.append(f"  {'':<30} | Pre Rec F1  Pre Rec F1  Pre Rec F1 | Pre Rec F1  Pre Rec F1  Pre Rec F1")
+        output.append(f"{'-'*110}")
+        
+        c = caa_results
+        f = farmers_results
+        
+        def safe_get(d, level, metric):
+            return d.get(level, {}).get(metric, 0.0)
+            
+        c_mic_p, c_mic_r, c_mic_f = safe_get(c, 'micro', 'precision'), safe_get(c, 'micro', 'recall'), safe_get(c, 'micro', 'f1')
+        c_mac_p, c_mac_r, c_mac_f = safe_get(c, 'macro', 'precision'), safe_get(c, 'macro', 'recall'), safe_get(c, 'macro', 'f1')
+        c_wt_p, c_wt_r, c_wt_f = safe_get(c, 'weighted', 'precision'), safe_get(c, 'weighted', 'recall'), safe_get(c, 'weighted', 'f1')
+        
+        f_mic_p, f_mic_r, f_mic_f = safe_get(f, 'micro', 'precision'), safe_get(f, 'micro', 'recall'), safe_get(f, 'micro', 'f1')
+        f_mac_p, f_mac_r, f_mac_f = safe_get(f, 'macro', 'precision'), safe_get(f, 'macro', 'recall'), safe_get(f, 'macro', 'f1')
+        f_wt_p, f_wt_r, f_wt_f = safe_get(f, 'weighted', 'precision'), safe_get(f, 'weighted', 'recall'), safe_get(f, 'weighted', 'f1')
+        
+        # Format the big row
+        row = (
+            f"  {model_name:<30} | "
+            f"{c_mic_p:.2f} {c_mic_r:.2f} {c_mic_f:.2f}  "
+            f"{c_mac_p:.2f} {c_mac_r:.2f} {c_mac_f:.2f}  "
+            f"{c_wt_p:.2f} {c_wt_r:.2f} {c_wt_f:.2f} | "
+            f"{f_mic_p:.2f} {f_mic_r:.2f} {f_mic_f:.2f}  "
+            f"{f_mac_p:.2f} {f_mac_r:.2f} {f_mac_f:.2f}  "
+            f"{f_wt_p:.2f} {f_wt_r:.2f} {f_wt_f:.2f}"
+        )
+        output.append(row)
+        output.append(f"{'-'*110}")
+        
+        final_text = "\n".join(output)
+        print(final_text)
+        self._append_to_results_file(final_text)
+
+    def plot_confusion_matrix(self, predictions: List[str], ground_truths: List[str], title: str = "Confusion Matrix for Article-Bias"):
+        """Plot and save confusion matrix as PNG."""
+        labels = ["Pro-Opp", "Pro-Govt", "Neutral"]
+        cm = confusion_matrix(ground_truths, predictions, labels=labels)
+        
+        plt.figure(figsize=(6, 5))
+        sns.heatmap(cm, annot=True, fmt='d', cmap='OrRd', xticklabels=labels, yticklabels=labels, 
+                    annot_kws={"size": 16, "weight": "bold"}, cbar=False)
+        plt.title(title, pad=20, size=14)
+        plt.xlabel("Predicted Labels", size=12)
+        plt.ylabel("True Labels", size=12)
+        
+        os.makedirs("results", exist_ok=True)
+        filename = f"results/confusion_matrix.png"
+        plt.tight_layout()
+        plt.savefig(filename, dpi=300)
+        plt.close()
+        msg = f"\n  📸 Saved Confusion Matrix to {filename}"
+        print(msg)
+        self._append_to_results_file(msg)
+        
+    def _append_to_results_file(self, text: str):
+        os.makedirs("results", exist_ok=True)
+        with open("results/results.txt", "a", encoding="utf-8") as f:
+            f.write(text + "\n")
